@@ -98,6 +98,7 @@ import {
 } from "../src/share";
 import { FakeServer, SimDevice, bytesOf, contentSurvives, converge, fleetDiff, mulberry32, textOf } from "./sim";
 import { onedriveItemUrl, onedriveReferencePath, onedriveRelativePath } from "../src/onedrive-core";
+import { decodeFolderRemovals, emptyFolderTree, newFolderRemovals, planCloudFolderRemovals } from "../src/folder-removals";
 import manifest from "../manifest.json";
 import pkg from "../package.json";
 import versions from "../versions.json";
@@ -228,6 +229,14 @@ console.log("ignore rules");
 	ok(!isIgnored("a/keep.pdf", ig), "device rules can re-include shared excludes");
 	const ig2 = buildIgnore(s, ".obsidian", "powerconnect", ["!.obsidian/plugins/powerconnect/state.json"]);
 	ok(isIgnored(".obsidian/plugins/powerconnect/state.json", ig2), "device rules cannot re-include the journal either");
+}
+{
+	const rules = buildIgnore(DEFAULT_SETTINGS, ".obsidian", "powerconnect-local", [], true);
+	ok(!isIgnored(".obsidian/plugins/powerconnect-local/main.js", rules), "a separately installed build can reach other devices");
+	ok(!isIgnored(".obsidian/plugins/powerconnect-local/manifest.json", rules), "the install identity can reach other devices");
+	ok(isIgnored(".obsidian/plugins/powerconnect-local/data.json", rules), "the local build's settings stay on this device");
+	ok(isIgnored(".obsidian/community-plugins.json", rules), "switching to a local build does not change other devices' enabled plugins");
+	ok(!isIgnored(".obsidian/plugins/powerconnect/main.js", rules), "the upstream plugin files remain eligible for config sync");
 }
 {
 	const p = parseSetupCode(makeSetupCode({ provider: "dropbox", clientId: "a1b2c3d4", folder: "Notes Vault", e2e: true }));
@@ -704,6 +713,23 @@ console.log("short reads: a 200 with a partial body is not a download");
 /* ---------- async: hashes, pkce, crypto ---------- */
 
 async function main() {
+	console.log("folder removals");
+	const candidates = planCloudFolderRemovals(
+		["Archive", "Archive/OId", "With file", "With file/Empty", "On this device", "Excluded", "Excluded/Child", ".private"],
+		["With file/Note.md"],
+		["on this device"],
+		(path) => path.startsWith("Excluded")
+	);
+	eq(candidates, ["Archive", "With file/Empty"], "Dropbox cleanup selects the outermost empty folders and protects excluded and local folders");
+	const folderRecords = newFolderRemovals(["Archive", "Archive/Old", "../outside", "/absolute", ".obsidian"], "sync");
+	const folderBytes = new TextEncoder().encode(JSON.stringify({ version: 1, entries: folderRecords }));
+	eq(decodeFolderRemovals(folderBytes.buffer), [{ path: "Archive", id: "sync_0" }], "only visible relative folder removals are sent to other devices");
+	const listEmpty = async (path: string) => ({ files: [], folders: path === "Archive" ? ["Archive/Old"] : [] });
+	eq(await emptyFolderTree("Archive", listEmpty, () => true), ["Archive/Old", "Archive"], "receiving devices remove empty folders from the bottom up");
+	eq(await emptyFolderTree("Archive", listEmpty, (path) => path !== "Archive/Old"), null, "receiving devices skip trees with an excluded folder");
+	const listWithNote = async (path: string) => path === "Archive/Old" ? { files: ["Archive/Old/Note.md"], folders: [] } : listEmpty(path);
+	eq(await emptyFolderTree("Archive", listWithNote, () => true), null, "receiving devices keep folders containing any local file");
+
 	console.log("content hash (Dropbox algorithm, oracle vectors from an independent implementation)");
 	eq(await contentHash(new ArrayBuffer(0)), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty file");
 	eq(await contentHash(new TextEncoder().encode("hello world").buffer as ArrayBuffer), "bc62d4b80d9e36da29c16c5d4d9f11731f36052c72401a76c23c0fb5a9b74423", "single block");

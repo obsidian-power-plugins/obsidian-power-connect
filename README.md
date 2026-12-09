@@ -81,7 +81,7 @@ Identical edits are recognized by content and never conflict at all.
 
 - Obsidian must be running for sync to happen. There is no background service.
 - If you also run Obsidian Sync, iCloud, or OneDrive on the same vault, turn file syncing off in one of them. Two syncers writing the same files invites duplicate conflict copies. Running both during a move is fine, and is how the plugin reaches your other devices in the first place.
-- Empty folders do not sync, since files define the tree.
+- Files create folders as they sync. With Dropbox, turn on **Remove empty Dropbox folders** on the device where you organize the vault. Power Connect removes obsolete empty folder trees through the Dropbox connection, and other updated devices remove their corresponding empty folders.
 - `Note.md` and `note.md` are treated as the same file, because your storage and your operating system treat them that way.
 
 ## How it is tested
