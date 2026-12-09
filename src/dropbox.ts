@@ -1,5 +1,6 @@
 import { Platform, requestUrl, RequestUrlResponse } from "obsidian";
-import { BatchCommit, BatchResult, DropboxError, ListEntry, RemoteFileMeta, asciiJsonHeader, assertWholeDownload, assertWholeUpload, backoffMs, isConflict, isNotFound, parseRetryAfter } from "./core";
+import { BatchCommit, BatchResult, DropboxError, ListEntry, RemoteFileMeta, asciiJsonHeader, assertWholeDownload, assertWholeUpload, backoffMs, isConflict, isNotFound, msToIsoSec, parseRetryAfter } from "./core";
+import { FOLDER_REMOVALS_FILE, FOLDER_REMOVALS_STAGING, decodeFolderRemovals, mergeFolderRemovals, type FolderRemoval } from "./folder-removals";
 
 /** On desktop, requestUrl (Electron's stack, no CORS constraints). On
  *  mobile, the webview's own fetch: the app-level native stack has been
@@ -327,8 +328,8 @@ export class Dropbox {
 		return this.toEntries((res.entries as unknown[]) ?? []);
 	}
 
-	/** A desktop folder can be behind Dropbox's live state. Verify the whole
-	 * cloud subtree, including files Power Connect's filters would skip. */
+	/** Verify the whole Dropbox subtree, including files the normal sync
+	 * filters would skip. */
 	async isEmptyFolderTree(root: string): Promise<boolean> {
 		try {
 			let res = await this.rpc("files/list_folder", { path: root, recursive: true, include_non_downloadable_files: true }, "check for files before removing the empty folder");
@@ -341,9 +342,69 @@ export class Dropbox {
 			}
 			return false;
 		} catch (error) {
-			if (isNotFound(error)) return false;
+			if (isNotFound(error) || (error instanceof DropboxError && error.tag.includes("not_folder"))) return false;
 			throw error;
 		}
+	}
+
+	async isPathMissing(path: string): Promise<boolean> {
+		try {
+			await this.rpc("files/get_metadata", { path }, "verify the folder removal");
+			return false;
+		} catch (error) {
+			if (isNotFound(error)) return true;
+			throw error;
+		}
+	}
+
+	async readFolderRemovals(root: string): Promise<{ entries: FolderRemoval[]; rev: string | null }> {
+		try {
+			const { bytes, meta } = await this.download(`${root}/${FOLDER_REMOVALS_FILE}`);
+			return { entries: decodeFolderRemovals(bytes), rev: meta.rev };
+		} catch (error) {
+			if (isNotFound(error)) return { entries: [], rev: null };
+			throw error;
+		}
+	}
+
+	async publishFolderRemovals(root: string, additions: FolderRemoval[]): Promise<void> {
+		if (!additions.length) return;
+		for (let attempt = 0; ; attempt++) {
+			const { entries, rev } = await this.readFolderRemovals(root);
+			const bytes = new TextEncoder().encode(JSON.stringify({ version: 1, entries: mergeFolderRemovals(entries, additions) }));
+			try {
+				await this.upload(`${root}/${FOLDER_REMOVALS_FILE}`, bytes.buffer, { mode: rev ? { update: rev } : "add", clientModified: msToIsoSec(Date.now()) });
+				return;
+			} catch (error) {
+				if (!isConflict(error) || attempt >= 3) throw error;
+			}
+		}
+	}
+
+	async stageEmptyFolder(root: string, entry: FolderRemoval): Promise<boolean> {
+		const source = `${root}/${entry.path}`;
+		if (!(await this.isEmptyFolderTree(source))) return false;
+		await this.ensureFolder(`${root}/${FOLDER_REMOVALS_STAGING}`);
+		try {
+			await this.move(source, `${root}/${FOLDER_REMOVALS_STAGING}/${entry.id}`);
+		} catch (error) {
+			if (!isNotFound(error)) throw error;
+		}
+		return this.finishStagedFolder(root, entry);
+	}
+
+	/** Dropbox's directory delete is recursive. Only delete from Power
+	 * Connect's private staging path after checking the moved tree again. A
+	 * racing upload stays intact and is restored when its old path is free. */
+	async finishStagedFolder(root: string, entry: FolderRemoval): Promise<boolean> {
+		const staged = `${root}/${FOLDER_REMOVALS_STAGING}/${entry.id}`;
+		if (await this.isPathMissing(staged)) return false;
+		if (!(await this.isEmptyFolderTree(staged))) {
+			await this.move(staged, `${root}/${entry.path}`);
+			return false;
+		}
+		await this.del(staged);
+		return true;
 	}
 
 	/* ---------- content ---------- */

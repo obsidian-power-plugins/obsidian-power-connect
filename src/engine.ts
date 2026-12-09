@@ -155,6 +155,7 @@ export interface JournalShape {
 	rootKey?: string;
 	remote?: Record<string, RemoteEntry>;
 	base?: Record<string, BaseEntry>;
+	folders?: Record<string, string>;
 }
 
 export class SyncEngine {
@@ -163,6 +164,7 @@ export class SyncEngine {
 	 *  changes, the journal is about a different world and must be rebuilt. */
 	rootKey = "";
 	remoteMap = new Map<string, RemoteEntry>();
+	remoteFolders = new Map<string, string>();
 	baseMap = new Map<string, BaseEntry>();
 	moveHints: MoveHint[] = [];
 	e2eKey: CryptoKey | null = null;
@@ -196,9 +198,12 @@ export class SyncEngine {
 	/* ---------------- journal ---------------- */
 
 	loadJournal(s: JournalShape) {
-		this.cursor = s.cursor ?? "";
+		// Older journals omitted folders. Relist once to include existing
+		// directories while keeping the paired file history.
+		this.cursor = s.folders ? (s.cursor ?? "") : "";
 		this.rootKey = s.rootKey ?? "";
 		this.remoteMap = new Map(Object.entries(s.remote ?? {}));
+		this.remoteFolders = new Map(Object.entries(s.folders ?? {}));
 		this.baseMap = new Map(Object.entries(s.base ?? {}));
 	}
 
@@ -207,6 +212,7 @@ export class SyncEngine {
 			cursor: this.cursor,
 			rootKey: this.rootKey,
 			remote: Object.fromEntries(this.remoteMap),
+			folders: Object.fromEntries(this.remoteFolders),
 			base: Object.fromEntries(this.baseMap),
 		};
 	}
@@ -232,6 +238,7 @@ export class SyncEngine {
 		this.cursor = "";
 		this.rootKey = "";
 		this.remoteMap.clear();
+		this.remoteFolders.clear();
 		this.baseMap.clear();
 		this.markerChecked = false;
 	}
@@ -477,11 +484,11 @@ export class SyncEngine {
 				// engine believing everything is still there
 				if (en.tag === "deleted") {
 					this.remoteMap.clear();
+					this.remoteFolders.clear();
 					this.host.log("warn", `The ${this.providerName()} folder itself was deleted; the delete guard will review what happens locally.`);
 				}
 				continue;
 			}
-			if (en.tag === "folder") continue;
 			if (!norm.toLowerCase().startsWith(rootN.toLowerCase() + "/")) continue;
 			const rel = norm.slice(rootN.length + 1);
 			const key = normKey(rel);
@@ -489,9 +496,14 @@ export class SyncEngine {
 			if (en.tag === "deleted") {
 				// a deleted folder arrives as one entry; everything under it is gone
 				this.remoteMap.delete(key);
+				this.remoteFolders.delete(key);
 				const prefix = key + "/";
 				for (const k of [...this.remoteMap.keys()]) if (k.startsWith(prefix)) this.remoteMap.delete(k);
+				for (const k of this.remoteFolders.keys()) if (k.startsWith(prefix)) this.remoteFolders.delete(k);
+			} else if (en.tag === "folder") {
+				this.remoteFolders.set(key, rel);
 			} else {
+				this.remoteFolders.delete(key);
 				this.remoteMap.set(key, {
 					path: rel,
 					rev: en.meta.rev,
@@ -509,6 +521,7 @@ export class SyncEngine {
 			await this.remote.ensureFolder(root);
 			const { entries, cursor } = await this.remote.listAll(root);
 			this.remoteMap.clear();
+			this.remoteFolders.clear();
 			this.applyEntries(entries);
 			this.cursor = cursor;
 			return;
@@ -706,6 +719,7 @@ export class SyncEngine {
 			this.host.log("info", `The ${this.providerName()} folder name changed; forgetting the old journal and re-merging against the new folder.`);
 			this.cursor = "";
 			this.remoteMap.clear();
+			this.remoteFolders.clear();
 			this.baseMap.clear();
 		}
 		this.rootKey = rk;

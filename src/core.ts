@@ -5,7 +5,7 @@
 
 /** Build stamp shown in settings and logged on load. Must match
  *  manifest.json's version; tests enforce it. */
-export const PCON_BUILD = "1.15.28";
+export const PCON_BUILD = "1.15.29";
 export const PCON_PLUGIN_ID = "powerconnect";
 declare const __PCON_BUILT_AT__: string | undefined;
 export const PCON_BUILT_AT = typeof __PCON_BUILT_AT__ === "string" ? __PCON_BUILT_AT__ : undefined;
@@ -604,7 +604,7 @@ export function buildIgnore(s: PconSettings, configDir: string, pluginId: string
 		}
 	}
 	lines.push(...forcedExcludes(configDir, pluginId));
-	if (localOnlyInstall) lines.push(`/${configDir}/plugins/${pluginId}/`, `/${configDir}/community-plugins.json`);
+	if (localOnlyInstall) lines.push(`/${configDir}/plugins/${pluginId}/data.json`, `/${configDir}/community-plugins.json`);
 	return compileIgnore(lines);
 }
 
