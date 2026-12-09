@@ -117,6 +117,7 @@ export interface EngineHost {
 	concurrency?(): number;
 	configDir(): string;
 	pluginFolderName(): string;
+	localOnlyInstall?(): boolean;
 	vaultName(): string;
 	deviceExcludeLines(): string[];
 	isWindows(): boolean;
@@ -461,7 +462,7 @@ export class SyncEngine {
 	}
 
 	buildIgnoreRules(): IgnoreRule[] {
-		return buildIgnore(this.host.settings(), this.host.configDir(), this.host.pluginFolderName(), this.host.deviceExcludeLines());
+		return buildIgnore(this.host.settings(), this.host.configDir(), this.host.pluginFolderName(), this.host.deviceExcludeLines(), this.host.localOnlyInstall?.());
 	}
 
 	/* ---------------- remote side ---------------- */

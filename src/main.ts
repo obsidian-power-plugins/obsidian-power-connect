@@ -1,4 +1,4 @@
-import { AbstractInputSuggest, App, ButtonComponent, ItemView, Modal, Notice as ObsidianNotice, Platform, Plugin, PluginSettingTab, Setting, type SettingDefinitionItem, type SettingDefinitionPage, type SettingDefinitionRender, SliderComponent, TFile, TFolder, WorkspaceLeaf, requestUrl, setIcon } from "obsidian";
+import { AbstractInputSuggest, App, ButtonComponent, FileSystemAdapter, ItemView, Modal, Notice as ObsidianNotice, Platform, Plugin, PluginSettingTab, Setting, type SettingDefinitionItem, type SettingDefinitionPage, type SettingDefinitionRender, SliderComponent, TFile, TFolder, WorkspaceLeaf, requestUrl, setIcon } from "obsidian";
 
 let pluginNoticesEnabled = () => true;
 
@@ -19,6 +19,8 @@ import {
 	MARKER_NAME,
 	Marker,
 	PCON_BUILD,
+	PCON_BUILT_AT,
+	PCON_PLUGIN_ID,
 	PconSettings,
 	Plan,
 	RemoteEntry,
@@ -26,7 +28,6 @@ import {
 	SyncBlocked,
 	BatchCommit,
 	backoffMs,
-	buildIgnore,
 	clientIdProblem,
 	contentHash,
 	fmtBytes,
@@ -98,6 +99,7 @@ import {
 } from "./share";
 import { decryptBytes, deriveKey, looksEncrypted, makeCheck, makeSalt, verifyCheck } from "./crypto";
 import { Dropbox, authUrl, exchangeCode, longpollChanges } from "./dropbox";
+import { planDesktopFolderCleanup } from "./desktop-folders";
 import { RemoteIO, SyncEngine, VaultIO } from "./engine";
 import { OneDrive, onedriveDeviceCode, onedrivePollToken } from "./onedrive";
 import { GDrive, gdriveSignIn } from "./gdrive";
@@ -210,6 +212,7 @@ class FolderSuggest extends AbstractInputSuggest<TFolder> {
 
 /** Settings that must never leave this device via data.json. */
 const SECRET_KEYS = ["refreshToken", "accessToken", "accessExpiry", "accountEmail", "e2ePassphrase", "odRefresh", "odAccess", "odExpiry", "odAccount", "gRefresh", "gAccess", "gExpiry", "gAccount"] as const;
+const DESKTOP_DROPBOX_FOLDER = "pcon-desktop-dropbox-folder";
 
 export default class PowerConnectPlugin extends Plugin {
 	settings: PconSettings = DEFAULT_SETTINGS;
@@ -372,6 +375,7 @@ export default class PowerConnectPlugin extends Plugin {
 			concurrency: () => (Platform.isMobileApp ? 1 : this.settings.concurrency),
 			configDir: () => this.app.vault.configDir,
 			pluginFolderName: () => this.pluginDirName(),
+			localOnlyInstall: () => this.manifest.id !== PCON_PLUGIN_ID,
 			vaultName: () => this.app.vault.getName(),
 			deviceExcludeLines: () => this.deviceExcludes.split(/\r?\n/),
 			isWindows: () => Platform.isWin,
@@ -429,7 +433,7 @@ export default class PowerConnectPlugin extends Plugin {
 		this.baseline = structuredClone(onDisk);
 		if (fileHasSecrets || pending) this.queueSave();
 		await this.loadState();
-		this.igCache = buildIgnore(this.settings, this.app.vault.configDir, this.pluginDirName(), this.deviceExcludes.split(/\r?\n/));
+		this.igCache = this.engine.buildIgnoreRules();
 		this.log("debug", `Power Connect ${this.manifest.version} (build ${PCON_BUILD})`);
 
 		this.statusEl = this.addStatusBarItem();
@@ -1023,7 +1027,7 @@ export default class PowerConnectPlugin extends Plugin {
 
 	/** Re-derive everything that hangs off settings. Cheap on purpose. */
 	applySettings() {
-		this.igCache = buildIgnore(this.settings, this.app.vault.configDir, this.pluginDirName(), this.deviceExcludes.split(/\r?\n/));
+		this.igCache = this.engine.buildIgnoreRules();
 		this.engine.markerDirty();
 		this.blockedNoticed = false;
 		this.scheduleAuto();
@@ -1832,6 +1836,38 @@ export default class PowerConnectPlugin extends Plugin {
 		this.refreshShareMarks();
 	}
 
+	private async desktopFolderCleanup(root: string, apply: boolean): Promise<string[]> {
+		const vault = this.app.vault;
+		if (!(Platform.isDesktop && Platform.isDesktopApp) || this.remote !== this.dropbox || !(vault.adapter instanceof FileSystemAdapter)) return [];
+		const dropboxPath = this.app.loadLocalStorage(DESKTOP_DROPBOX_FOLDER);
+		if (typeof dropboxPath !== "string" || !dropboxPath) return [];
+		try {
+			const configDir = normKey(vault.configDir);
+			const ignored = (relative: string) => {
+				const key = normKey(relative);
+				return key === configDir || key.startsWith(`${configDir}/`) || isIgnored(`${relative}/`, this.igCache);
+			};
+			const cleanup = await planDesktopFolderCleanup({
+				vaultPath: vault.adapter.getBasePath(),
+				dropboxPath,
+				remoteName: root,
+				localPaths: new Set(vault.getAllLoadedFiles().map((file) => normKey(file.path))),
+				ignore: ignored,
+			});
+			if (!apply) return cleanup.paths;
+			const removed = await cleanup.remove((relative) => this.dropbox.isEmptyFolderTree(`${root}/${relative}`), (relative) =>
+				this.remote === this.dropbox && this.remoteRoot() === root && this.app.loadLocalStorage(DESKTOP_DROPBOX_FOLDER) === dropboxPath && !ignored(relative)
+			);
+			if (removed.length) this.log("info", `Removed ${removed.length} empty Dropbox folder(s): ${removed.join(", ")}`);
+			return removed;
+		} catch (error) {
+			const message = `Dropbox folder cleanup: ${msg(error)}`;
+			this.log("warn", message);
+			if (!apply) new Notice(`Power Connect: ${message}`);
+			return [];
+		}
+	}
+
 	async previewSync(): Promise<void> {
 		if (!this.remote.connected) {
 			new Notice(`Power Connect: connect ${this.remote.name} in settings first.`);
@@ -1848,7 +1884,8 @@ export default class PowerConnectPlugin extends Plugin {
 		try {
 			const prep = await this.engine.prepare((t) => this.setStatus("sync", `⇄ ${t}`));
 			this.engine.moveHints = hints.concat(this.engine.moveHints);
-			new PlanModal(this.app, this, prep.plan).open();
+			const emptyFolders = prep.joining ? [] : await this.desktopFolderCleanup(prep.root, false);
+			new PlanModal(this.app, this, prep.plan, emptyFolders).open();
 		} catch (e) {
 			this.log("error", `Preview failed: ${msg(e)}`);
 			new Notice(`Power Connect: ${msg(e)}`, 8000);
@@ -1902,6 +1939,7 @@ export default class PowerConnectPlugin extends Plugin {
 				return;
 			}
 			let plan = prep.plan;
+			let cleanFolders = true;
 			if (plan.holdDeletes) {
 				if (interactive) {
 					const choice = await new DeleteHoldModal(this.app, this.remote.name, plan).ask();
@@ -1909,10 +1947,14 @@ export default class PowerConnectPlugin extends Plugin {
 						this.log("info", "Sync canceled at the delete review.");
 						return;
 					}
-					if (choice === "skip") plan = stripDeletes(plan);
+					if (choice === "skip") {
+						plan = stripDeletes(plan);
+						cleanFolders = false;
+					}
 				} else {
 					const held = plan.deletesLocal + plan.deletesRemote;
 					plan = stripDeletes(plan);
+					cleanFolders = false;
 					if (!this.deleteHoldNoticed) {
 						this.deleteHoldNoticed = true;
 						new Notice(`Power Connect held back ${held} deletions as a safety measure. Run "Preview sync" to review and apply them.`, 0);
@@ -1929,20 +1971,21 @@ export default class PowerConnectPlugin extends Plugin {
 				lastPaint = now;
 				this.setStatus("sync", `⇄ ${t}`);
 			});
+			const removedFolders = cleanFolders && !prep.joining && !stats.errors.length ? await this.desktopFolderCleanup(prep.root, true) : [];
 			this.lastSyncMs = Date.now();
 			this.failStreak = 0;
 			this.dirty.clear();
 			this.nextAutoOkMs = 0;
 			await this.saveState();
 			void this.checkSelfUpdate();
-			const summary = statsSummary(stats);
+			const summary = removedFolders.length ? `${statsSummary(stats)}, ${removedFolders.length} empty Dropbox folder(s) removed` : statsSummary(stats);
 			this.log("info", `Sync done: ${summary}`);
 			if (stats.errors.length) {
 				this.setStatus("warn", `⇄ ${fmtClock(this.lastSyncMs)} ⚠`, `Power Connect: ${stats.errors.length} file(s) failed; see the sync log`);
 				this.notify(`Power Connect: ${summary}. See the sync log.`, "errors", 8000);
 			} else {
 				this.refreshIdleStatus();
-				const changed = stats.up + stats.down + stats.moves + stats.conflicts + stats.delLocal + stats.delRemote > 0;
+				const changed = stats.up + stats.down + stats.moves + stats.conflicts + stats.delLocal + stats.delRemote + removedFolders.length > 0;
 				if (interactive) new Notice(`Power Connect: ${summary}.`);
 				else this.notify(`Power Connect: ${summary}.`, changed ? "changes" : "all");
 			}
@@ -2017,7 +2060,7 @@ export default class PowerConnectPlugin extends Plugin {
 		this.engine.resetJournal();
 		this.lastSyncMs = 0;
 		await this.saveState();
-		for (const k of ["pcon-secrets", "pcon-device-excludes", "pcon-paused", "pcon-setup-dismissed", "pcon-device-id"]) {
+		for (const k of ["pcon-secrets", "pcon-device-excludes", "pcon-paused", "pcon-setup-dismissed", "pcon-device-id", DESKTOP_DROPBOX_FOLDER]) {
 			this.app.saveLocalStorage(k, null);
 		}
 		this.deviceExcludes = "";
@@ -3208,7 +3251,8 @@ class PlanModal extends Modal {
 	constructor(
 		app: App,
 		private plugin: PowerConnectPlugin,
-		private plan: Plan
+		private plan: Plan,
+		private emptyFolders: string[]
 	) {
 		super(app);
 	}
@@ -3218,7 +3262,7 @@ class PlanModal extends Modal {
 		contentEl.addClass("pcon-modal");
 		this.titleEl.setText("Sync preview");
 		const p = this.plan;
-		if (!p.actions.filter((a) => a.t !== "dropBase" && a.t !== "adopt").length) {
+		if (!p.actions.filter((a) => a.t !== "dropBase" && a.t !== "adopt").length && !this.emptyFolders.length) {
 			contentEl.createEl("p", { text: p.adopts ? `Everything lines up: ${p.adopts} file(s) match by content and will pair up without any transfer.` : "Everything is in sync. Nothing to do." });
 		}
 		if (p.holdDeletes) {
@@ -3241,6 +3285,7 @@ class PlanModal extends Modal {
 		section("Conflicts to resolve", of("conflict"));
 		section(`Delete on ${this.plugin.remote.name}`, of("deleteRemote"));
 		section("Delete in this vault (to trash)", of("deleteLocal"));
+		section("Empty Dropbox folders to check and remove", this.emptyFolders);
 		if (p.adopts) contentEl.createEl("p", { cls: "pcon-muted", text: `${p.adopts} file(s) already match by content and will pair up without any transfer.` });
 
 		new Setting(contentEl)
@@ -4798,6 +4843,18 @@ class PconSettingTab extends PluginSettingTab {
 				},
 			});
 
+			if (Platform.isDesktop && Platform.isDesktopApp && s.provider === "dropbox") storage.push({
+				name: "Remove empty Dropbox folders",
+				desc: "Enter the full path to this vault's folder in the Dropbox desktop app. Leave it blank to turn cleanup off.",
+				help: "After syncing, Power Connect removes empty Dropbox folders that are gone from this desktop vault. Dropbox's desktop app publishes the removals. This path applies to this device only.",
+				build: (st) => {
+					st.addText((t) => t
+						.setPlaceholder("Full Dropbox folder path")
+						.setValue((this.app.loadLocalStorage(DESKTOP_DROPBOX_FOLDER) as string | null) ?? "")
+						.onChange((value) => this.app.saveLocalStorage(DESKTOP_DROPBOX_FOLDER, value.trim() || null)));
+				},
+			});
+
 			const protOn = this.plugin.engine.protectionSeen || !!this.plugin.engine.secretsKey;
 			storage.push({
 				name: "Encryption",
@@ -5407,10 +5464,12 @@ class PconSettingTab extends PluginSettingTab {
 			},
 		];
 
+		const localUpdate = (this.plugin.manifest as { updatedAt?: string }).updatedAt;
+		const buildTime = localUpdate ?? PCON_BUILT_AT;
 		const about: Row[] = [
 			{
-				name: `Power Connect ${this.plugin.manifest.version}`,
-				desc: `Build ${PCON_BUILD}. Last synced ${this.plugin.lastSyncMs ? new Date(this.plugin.lastSyncMs).toLocaleString() : "never"}.`,
+				name: `${this.plugin.manifest.name} ${this.plugin.manifest.version}`,
+				desc: `${localUpdate ? "Updated" : "Built"} ${buildTime ? new Date(buildTime).toLocaleString() : "at an unknown time"}. Last synced ${this.plugin.lastSyncMs ? new Date(this.plugin.lastSyncMs).toLocaleString() : "never"}.`,
 			},
 		];
 

@@ -327,6 +327,25 @@ export class Dropbox {
 		return this.toEntries((res.entries as unknown[]) ?? []);
 	}
 
+	/** A desktop folder can be behind Dropbox's live state. Verify the whole
+	 * cloud subtree, including files Power Connect's filters would skip. */
+	async isEmptyFolderTree(root: string): Promise<boolean> {
+		try {
+			let res = await this.rpc("files/list_folder", { path: root, recursive: true, include_non_downloadable_files: true }, "check for files before removing the empty folder");
+			for (let page = 0; page < 500; page++) {
+				const entries = res.entries as { ".tag"?: string }[] | undefined;
+				if (!Array.isArray(entries) || entries.some((entry) => entry?.[".tag"] !== "folder")) return false;
+				if (res.has_more === false) return true;
+				if (res.has_more !== true || typeof res.cursor !== "string" || !res.cursor) return false;
+				res = await this.rpc("files/list_folder/continue", { cursor: res.cursor }, "check for files before removing the empty folder");
+			}
+			return false;
+		} catch (error) {
+			if (isNotFound(error)) return false;
+			throw error;
+		}
+	}
+
 	/* ---------- content ---------- */
 
 	async download(path: string): Promise<{ bytes: ArrayBuffer; meta: RemoteFileMeta }> {

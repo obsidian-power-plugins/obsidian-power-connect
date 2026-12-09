@@ -230,6 +230,13 @@ console.log("ignore rules");
 	ok(isIgnored(".obsidian/plugins/powerconnect/state.json", ig2), "device rules cannot re-include the journal either");
 }
 {
+	const rules = buildIgnore(DEFAULT_SETTINGS, ".obsidian", "powerconnect-local", [], true);
+	ok(isIgnored(".obsidian/plugins/powerconnect-local/main.js", rules), "a separately installed build stays on this device");
+	ok(isIgnored(".obsidian/plugins/powerconnect-local/data.json", rules), "the local build's settings stay on this device");
+	ok(isIgnored(".obsidian/community-plugins.json", rules), "switching to a local build does not change other devices' enabled plugins");
+	ok(!isIgnored(".obsidian/plugins/powerconnect/main.js", rules), "the upstream plugin files remain eligible for config sync");
+}
+{
 	const p = parseSetupCode(makeSetupCode({ provider: "dropbox", clientId: "a1b2c3d4", folder: "Notes Vault", e2e: true }));
 	ok(!!p && p.provider === "dropbox" && p.clientId === "a1b2c3d4" && p.folder === "Notes Vault" && p.e2e === true, "setup code round-trips, provider defaulting to dropbox");
 	eq(parseSetupCode("PCON-SETUP:1:!!!!"), null, "garbage setup code rejected");

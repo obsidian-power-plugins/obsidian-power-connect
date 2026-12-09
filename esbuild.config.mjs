@@ -26,6 +26,7 @@ const ctx = await esbuild.context({
 	logLevel: "info",
 	sourcemap: prod ? false : "inline",
 	treeShaking: true,
+	define: { __PCON_BUILT_AT__: JSON.stringify(new Date().toISOString()) },
 	outfile: "main.js",
 });
 
